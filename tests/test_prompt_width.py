@@ -48,32 +48,70 @@ class PromptWidthTests(unittest.TestCase):
             self.assertIn(' 5s ', self.bar(home, repo, 200, '--cmd-duration=5000'))
             self.assertNotIn(' 2s ', self.bar(home, repo, 200, '--cmd-duration=2000'))
 
+    def simulate_share(self, home, share):
+        # Simulate an SMB mount without changing the host's mounts.
+        scripts = home / '.config/starship'
+        scripts.mkdir(parents=True)
+        mounts = home / 'mounts'
+        source = (ROOT / 'bar.sh').read_text().replace('/proc/self/mounts', str(mounts))
+        (scripts / 'bar.sh').write_text(source)
+        escaped = str(share).replace(' ', r'\040')
+        mounts.write_text(f'//server/share {escaped} cifs rw 0 0\n')
+        return mounts
+
+    def test_network_symlink_and_mount_formats(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary).resolve()
+            share = home / 'network share'
+            repo = share / 'repo'
+            repo.mkdir(parents=True)
+            alias = home / 'alias'
+            alias.symlink_to(share)
+            subprocess.run(['git', 'init', '-q', '-b', 'work'], cwd=repo, check=True)
+            (repo / 'package.json').write_text('{"version":"2.3.4"}')
+            subprocess.run(['git', 'add', 'package.json'], cwd=repo, check=True)
+            (repo / 'new').touch()
+
+            mounts = self.simulate_share(home, share)
+            mount = home / 'mount'
+            mount.write_text('#!/bin/sh\n[ "$1 $2" = "-t smbfs,nfs,afpfs" ] || exit 1\n'
+                             f'echo "//server/share on {share} (smbfs, nodev, mounted by user)"\n')
+            mount.chmod(0o755)
+            for platform in ('Linux', 'macOS'):
+                with self.subTest(platform=platform):
+                    if platform == 'macOS':
+                        mounts.unlink()
+                    bar = self.bar(home, alias / 'repo', 160, PATH=f"{home}:{os.environ['PATH']}")
+                    self.assertIn('~/alias/repo', bar)
+                    self.assertIn('work  +1 ', bar)
+                    self.assertNotIn('?1', bar)
+                    self.assertIn('2.3.4', bar)
+
+            # Keep a completed Git result even when a project tool stalls.
+            node = home / 'node'
+            node.write_text('#!/bin/sh\nexec sleep 3\n')
+            node.chmod(0o755)
+            bar = self.bar(home, alias / 'repo', 160, PATH=f"{home}:{os.environ['PATH']}")
+            self.assertIn('work  +1 ', bar)
+            self.assertNotIn('2.3.4', bar)
+
     def test_network_status_and_stalled_git(self):
         with tempfile.TemporaryDirectory() as temporary:
-            home = Path(temporary)
-            scripts = home / '.config/starship'
-            scripts.mkdir(parents=True)
+            home = Path(temporary).resolve()
             repo = home / 'network share'
             repo.mkdir()
             subprocess.run(['git', 'init', '-q', '-b', 'work'], cwd=repo, check=True)
             tracked = repo / 'tracked'
             tracked.write_text('staged')
             subprocess.run(['git', 'add', 'tracked'], cwd=repo, check=True)
-            tracked.write_text('changed again')
+            tracked.write_text('edited')
             (repo / 'new').touch()
 
-            # Simulate an SMB mount without changing the host's mounts.
-            mounts = home / 'mounts'
-            source = (ROOT / 'bar.sh').read_text().replace('/proc/self/mounts', str(mounts))
-            (scripts / 'bar.sh').write_text(source)
-            mounts.write_text('')
-            self.assertIn('work  +1 ?1 !1 ', self.bar(home, repo, 160))
-            escaped = str(repo).replace(' ', r'\040')
-            mounts.write_text(f'//server/share {escaped} cifs rw 0 0\n')
+            mounts = self.simulate_share(home, repo)
             self.assertIn('work  +1 !1 ', self.bar(home, repo, 160))
 
             git = home / 'git'
-            git.write_text('#!/bin/sh\nif [ "$1" = status ]; then exec sleep 3; fi\n'
+            git.write_text('#!/bin/sh\ncase " $* " in *" status "*) exec sleep 3 ;; esac\n'
                            f'exec "{shutil.which("git")}" "$@"\n')
             git.chmod(0o755)
             bar = self.bar(home, repo, 160, '--status=127', PATH=f"{home}:{os.environ['PATH']}")
@@ -82,6 +120,16 @@ class PromptWidthTests(unittest.TestCase):
             self.assertIn(' work  ', bar)
             self.assertNotIn('+1', bar)
             self.assertIn(' 127 ', bar)
+
+            subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.org',
+                            'commit', '-qm', 'initial'], cwd=repo, check=True)
+            subprocess.run(['git', 'switch', '--detach', '-q'], cwd=repo, check=True)
+            sha = subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD'], cwd=repo, text=True)
+            bar = self.bar(home, repo, 160, PATH=f"{home}:{os.environ['PATH']}")
+            self.assertIn(f' {sha.strip()}  ', bar)
+
+            mounts.write_text('')
+            self.assertIn(' ?1 !1 ', self.bar(home, repo, 160))
 
     def test_status_and_duration_without_proc(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -121,10 +169,10 @@ class PromptWidthTests(unittest.TestCase):
             binaries = home / 'bin'
             binaries.mkdir()
             locale = binaries / 'locale'
-            uname = binaries / 'uname'
-            uname.write_text('#!/bin/sh\nprintf "%s\\n" "$LC_ALL" >> "$HOME/observed-locales"\n'
-                             f'exec "{shutil.which("uname")}" "$@"\n')
-            uname.chmod(0o755)
+            date = binaries / 'date'
+            date.write_text('#!/bin/sh\nprintf "%s\\n" "$LC_ALL" >> "$HOME/observed-locales"\n'
+                            f'exec "{shutil.which("date")}" "$@"\n')
+            date.chmod(0o755)
             choices = [(fallback, fallback)]
             if preferred:
                 choices.append((fallback + '\n' + preferred, preferred))
@@ -134,6 +182,7 @@ class PromptWidthTests(unittest.TestCase):
                 for width in (60, 200):
                     with self.subTest(locale=expected, width=width):
                         self.assertEqual(len(self.bar(home, home, width,
+                                         LC_ALL='', LC_CTYPE='', LANG='',
                                          PATH=str(binaries) + os.pathsep + os.environ['PATH'])), width)
                 observed = home / 'observed-locales'
                 self.assertEqual(set(observed.read_text().splitlines()), {expected})
