@@ -2,7 +2,7 @@
 
 add_newline = true
 scan_timeout = 30
-command_timeout = 800
+command_timeout = 5000  # git status in a NAS folder can take 1-3 s
 palette = "miami_wind"
 
 # The whole top line comes from ~/.config/starship/bar.sh, which fits it to the terminal width.
