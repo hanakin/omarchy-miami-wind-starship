@@ -156,18 +156,42 @@ EOF
 # kernel, kill only its process group and return without waiting for it.
 network_probes() {
 	if ! command -v perl >/dev/null; then
-		timeout -s KILL 0.48 /bin/bash "$0" --probe 2>/dev/null
+		timeout -s KILL 0.45 /bin/bash "$0" --probe 2>/dev/null
 		return
 	fi
 	perl -MTime::HiRes=alarm -e '
+		sub read_head {
+			my $git = $ENV{GIT_DIR};
+			unless ($git) {
+				require Cwd;
+				my $dir = Cwd::getcwd() // return;
+				until (-e "$dir/.git") {
+					$dir =~ s{/[^/]+$}{} or return;
+				}
+				$git = "$dir/.git";
+			}
+			if (-f $git) {
+				open my $link, "<", $git or return;
+				<$link> =~ /^gitdir: (.+)$/ or return;
+				my $target = $1;
+				$git =~ s{[^/]+$}{};
+				$git = $target =~ m{^/} ? $target : "$git$target";
+			}
+			open my $file, "<", "$git/HEAD" or return;
+			my $head = <$file> // return;
+			return $1 if $head =~ m{^ref: refs/heads/([^\x00-\x20\x7f]+)$};
+			return substr($head, 0, 7) if $head =~ /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+			return;
+		}
 		sub bounded {
-			my ($budget, @cmd) = @_;
+			my ($budget, $run) = @_;
 			pipe(my $reader, my $writer) or die;
 			my $pid = fork() // die;
 			if (!$pid) {
 				setpgrp(0, 0) or die;
 				open STDOUT, ">&", $writer or die;
-				exec @cmd or die;
+				$run->();
+				exit 0;
 			}
 			close $writer;
 			my $result = "";
@@ -180,9 +204,12 @@ network_probes() {
 			alarm 0;
 			return $result;
 		}
-		print bounded(0.48, "/bin/bash", $ARGV[0], "--probe")
-		   || "head:" . bounded(0.10, "/bin/sh", "-c",
-		       "git symbolic-ref --quiet --short HEAD || git rev-parse --short HEAD");
+		print bounded(0.45, sub { exec "/bin/bash", $ARGV[0], "--probe" })
+		   || "head:" . bounded(0.06, sub {
+				my $name = read_head();
+				if (defined $name) { print $name; return }
+				exec "/bin/sh", "-c", "git symbolic-ref --quiet --short HEAD || git rev-parse --short HEAD";
+			});
 	' "$0" 2>/dev/null
 }
 

@@ -107,12 +107,12 @@ class PromptWidthTests(unittest.TestCase):
             tracked.write_text('edited')
             (repo / 'new').touch()
 
-            mounts = self.simulate_share(home, repo)
+            mounts = self.simulate_share(home, home)
             self.assertIn('work  +1 !1 ', self.bar(home, repo, 160))
 
             git = home / 'git'
-            git.write_text('#!/bin/sh\ncase " $* " in *" status "*) exec sleep 3 ;; esac\n'
-                           f'exec "{shutil.which("git")}" "$@"\n')
+            # Even the fallback cannot rely on a responsive Git process.
+            git.write_text('#!/bin/sh\nexec sleep 3\n')
             git.chmod(0o755)
             bar = self.bar(home, repo, 160, '--status=127', PATH=f"{home}:{os.environ['PATH']}")
             self.assertEqual(len(bar), 160)
@@ -124,9 +124,17 @@ class PromptWidthTests(unittest.TestCase):
             subprocess.run(['git', '-c', 'user.name=test', '-c', 'user.email=test@example.org',
                             'commit', '-qm', 'initial'], cwd=repo, check=True)
             subprocess.run(['git', 'switch', '--detach', '-q'], cwd=repo, check=True)
-            sha = subprocess.check_output(['git', 'rev-parse', '--short', 'HEAD'], cwd=repo, text=True)
+            sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True)[:7]
             bar = self.bar(home, repo, 160, PATH=f"{home}:{os.environ['PATH']}")
-            self.assertIn(f' {sha.strip()}  ', bar)
+            self.assertIn(f' {sha}  ', bar)
+
+            linked = home / 'linked'
+            subprocess.run(['git', 'worktree', 'add', '-q', '-b', 'topic/test', str(linked)],
+                           cwd=repo, check=True)
+            nested = linked / 'nested'
+            nested.mkdir()
+            bar = self.bar(home, nested, 160, PATH=f"{home}:{os.environ['PATH']}")
+            self.assertIn(' topic/test  ', bar)
 
             mounts.write_text('')
             self.assertIn(' ?1 !1 ', self.bar(home, repo, 160))
