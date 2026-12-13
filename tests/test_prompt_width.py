@@ -20,7 +20,7 @@ BRANCH = 'feature/a-long-branch-name-that-keeps-going'
 class PromptWidthTests(unittest.TestCase):
     def bar(self, home, cwd, width, *flags, **overrides):
         env = dict(os.environ, HOME=str(home), STARSHIP_CONFIG=str(ROOT / 'starship.toml'),
-                   STARSHIP_SHELL='sh', MIAMI_WIND_COLS=str(width), PWD=str(cwd))
+                   TERM='xterm-256color', STARSHIP_SHELL='sh', MIAMI_WIND_COLS=str(width), PWD=str(cwd))
         env.update(overrides)
         out = subprocess.run(['starship', 'prompt', f'--terminal-width={width}', *flags],
                              cwd=cwd, env=env, capture_output=True, text=True, check=True).stdout
@@ -47,6 +47,41 @@ class PromptWidthTests(unittest.TestCase):
             self.assertNotIn(' 1 ', self.bar(home, repo, 200, '--status=0'))
             self.assertIn(' 5s ', self.bar(home, repo, 200, '--cmd-duration=5000'))
             self.assertNotIn(' 2s ', self.bar(home, repo, 200, '--cmd-duration=2000'))
+
+    def test_network_status_and_stalled_git(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            scripts = home / '.config/starship'
+            scripts.mkdir(parents=True)
+            repo = home / 'network share'
+            repo.mkdir()
+            subprocess.run(['git', 'init', '-q', '-b', 'work'], cwd=repo, check=True)
+            tracked = repo / 'tracked'
+            tracked.write_text('staged')
+            subprocess.run(['git', 'add', 'tracked'], cwd=repo, check=True)
+            tracked.write_text('changed again')
+            (repo / 'new').touch()
+
+            # Simulate an SMB mount without changing the host's mounts.
+            mounts = home / 'mounts'
+            source = (ROOT / 'bar.sh').read_text().replace('/proc/self/mounts', str(mounts))
+            (scripts / 'bar.sh').write_text(source)
+            mounts.write_text('')
+            self.assertIn('work  +1 ?1 !1 ', self.bar(home, repo, 160))
+            escaped = str(repo).replace(' ', r'\040')
+            mounts.write_text(f'//server/share {escaped} cifs rw 0 0\n')
+            self.assertIn('work  +1 !1 ', self.bar(home, repo, 160))
+
+            git = home / 'git'
+            git.write_text('#!/bin/sh\nif [ "$1" = status ]; then exec sleep 3; fi\n'
+                           f'exec "{shutil.which("git")}" "$@"\n')
+            git.chmod(0o755)
+            bar = self.bar(home, repo, 160, '--status=127', PATH=f"{home}:{os.environ['PATH']}")
+            self.assertEqual(len(bar), 160)
+            self.assertIn('network share', bar)
+            self.assertIn(' work  ', bar)
+            self.assertNotIn('+1', bar)
+            self.assertIn(' 127 ', bar)
 
     def test_status_and_duration_without_proc(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -86,10 +121,10 @@ class PromptWidthTests(unittest.TestCase):
             binaries = home / 'bin'
             binaries.mkdir()
             locale = binaries / 'locale'
-            wc = binaries / 'wc'
-            wc.write_text('#!/bin/sh\nprintf "%s\\n" "$LC_ALL" >> "$HOME/wc-locales"\n'
-                          f'exec "{shutil.which("wc")}" "$@"\n')
-            wc.chmod(0o755)
+            uname = binaries / 'uname'
+            uname.write_text('#!/bin/sh\nprintf "%s\\n" "$LC_ALL" >> "$HOME/observed-locales"\n'
+                             f'exec "{shutil.which("uname")}" "$@"\n')
+            uname.chmod(0o755)
             choices = [(fallback, fallback)]
             if preferred:
                 choices.append((fallback + '\n' + preferred, preferred))
@@ -100,7 +135,7 @@ class PromptWidthTests(unittest.TestCase):
                     with self.subTest(locale=expected, width=width):
                         self.assertEqual(len(self.bar(home, home, width,
                                          PATH=str(binaries) + os.pathsep + os.environ['PATH'])), width)
-                observed = home / 'wc-locales'
+                observed = home / 'observed-locales'
                 self.assertEqual(set(observed.read_text().splitlines()), {expected})
                 observed.unlink()
 
