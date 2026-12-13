@@ -152,7 +152,7 @@ find_up() {
 	dir="$PWD"
 	while [ "$dir" != "/" ]; do
 		[ -e "$dir/$1" ] && return 0
-		dir="$(dirname "$dir")"
+		dir="${dir%/*}"; dir="${dir:-/}"
 	done
 	[ -e "/$1" ]
 }
@@ -201,7 +201,7 @@ segment_package() {
 			pkg="$dir/package.json"
 			break
 		fi
-		dir="$(dirname "$dir")"
+		dir="${dir%/*}"; dir="${dir:-/}"
 	done
 	if [ -n "$pkg" ]; then
 		ver="$(sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$pkg" | head -n 1)"
