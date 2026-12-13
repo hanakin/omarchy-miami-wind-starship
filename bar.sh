@@ -6,112 +6,6 @@
 # is measured, and pieces are dropped or shortened in order of importance until the
 # line fits, so it never wraps at any width.
 
-# Read the mount table locally. Asking a stalled server for filesystem stats can block.
-on_network() {
-	if [ -r /proc/self/mounts ]; then
-		awk '$3 ~ /^(cifs|smb3|smbfs|nfs|nfs4|fuse[.]sshfs)$/ {
-			gsub(/\\040/, " ", $2)
-			if (index(ENVIRON["PWD"] "/", $2 "/") == 1) found = 1
-		} END { exit !found }' /proc/self/mounts
-	else
-		while IFS= read -r line; do
-			[ -n "$line" ] || continue
-			mountpoint=${line#* on }
-			case "$PWD/" in "${mountpoint% (*}/"*) return 0 ;; esac
-		done <<EOF
-$(mount -t smbfs,nfs,afpfs 2>/dev/null)
-EOF
-		return 1
-	fi
-}
-
-# A private pipe keeps a stuck descendant from holding Starship's output
-# stream open. Kill only this worker's process group, without waiting on SMB.
-bounded() {
-	perl -MTime::HiRes=alarm -MPOSIX -e '
-		my $budget = shift;
-		my $pid = open(my $bar, "-|") // exit 1;
-		if (!$pid) {
-			setpgrp(0, 0) or die;
-			exec @ARGV or die;
-		}
-		$SIG{ALRM} = sub { kill 9, -$pid; POSIX::_exit(1) };
-		alarm $budget;
-		local $/;
-		my $result = <$bar> // exit 1;
-		close $bar or exit 1;
-		alarm 0;
-		print $result;
-	' "$@" 2>/dev/null
-}
-
-mode=$1
-branch=""
-if [ -z "$mode" ] && on_network; then
-	# Leave room for BSD ps and a branch-only fallback inside Starship's 800 ms.
-	budget=0.42
-	case "$OSTYPE" in darwin*) budget=0.24 ;; esac
-	if bar="$(bounded "$budget" /bin/bash "$0" --network)"; then
-		printf '%s' "$bar"
-		exit 0
-	fi
-	# A slow index refresh can still leave enough time to read HEAD.
-	mode=--basic
-	branch="$(bounded 0.12 git symbolic-ref --quiet HEAD)"
-	branch=${branch#refs/heads/}
-fi
-
-# Measure characters, not bytes, whatever locale the shell was started with.
-LC_ALL="$(locale -a 2>/dev/null | awk 'tolower($0) ~ /^c\.utf-?8$/ { c = $0 } tolower($0) ~ /\.utf-?8$/ && !utf8 { utf8 = $0 } END { print c ? c : utf8 }')"
-export LC_ALL
-
-# Starship gives custom commands neither the width, the last exit status nor its
-# duration; they exist only on the command line of the starship process that runs us.
-pid=$PPID
-while [ "${pid:-1}" -gt 1 ]; do
-	if [ -r "/proc/$pid/comm" ]; then
-		read -r comm <"/proc/$pid/comm" && [ "$comm" = starship ] && break
-		read -r _ _ _ pid _ <"/proc/$pid/stat" 2>/dev/null || pid=1
-	else
-		info="$(ps -ww -o ppid=,comm= -p "$pid" 2>/dev/null)" || break
-		read -r parent comm <<EOF
-$info
-EOF
-		[ "${comm##*/}" = starship ] && break
-		pid="$parent"
-	fi
-done
-status=0 duration=0 cols=""
-read_arg() {
-	case "$1" in
-		--status=*) status=${1#*=} ;;
-		--cmd-duration=*) duration=${1#*=} ;;
-		--terminal-width=*) cols=${1#*=} ;;
-	esac
-}
-if [ -r "/proc/$pid/cmdline" ]; then
-	while IFS= read -r -d '' arg; do read_arg "$arg"; done <"/proc/$pid/cmdline"
-else
-	args="$(ps -ww -o args= -p "$pid" 2>/dev/null)"
-	set -f
-	for arg in $args; do read_arg "$arg"; done
-	set +f
-fi
-cols="${MIAMI_WIND_COLS:-$cols}"
-if [ -z "$cols" ]; then
-	size="$(stty size 2>/dev/null </dev/tty)"
-	cols="${size##* }"
-fi
-cols="${cols:-80}"
-
-# Glyphs
-esc=$'\033'
-lead_icon=$'\363\261\232\235'
-sep_r=$'\356\202\260'
-sep_l=$'\356\202\262'
-cap_r=$'\356\202\264'
-branch_icon=$'\357\220\230'
-
 # Colors
 base_fg="30;30;46"
 pink="244;114;182"
@@ -127,35 +21,13 @@ git_green="74;222;128"
 git_yellow="254;240;138"
 git_red="244;63;94"
 
-# Left side: host and path
-
-host="$(uname -n)"
-host="${host%%.*}"
-
-path="$PWD"
-case "$path" in
-	"$HOME") path="~" ;;
-	"$HOME"/*) path="~${path#"$HOME"}" ;;
-esac
-path=${path//Documents/$'\363\260\210\231 '}
-path=${path//Downloads/$'\357\200\231 '}
-path=${path//Music/$'\357\200\201 '}
-path=${path//Pictures/$'\357\200\276 '}
-path=${path//Developer/$'\363\260\262\213 '}
-# Keep the last three directories, like Starship's truncation_length = 3.
-prefix=${path%/*/*/*}
-[ -n "$prefix" ] && [ "$prefix" != "$path" ] && path="…${path#"$prefix"}"
-
 # Left side: git
 
-in_git=0
-[ -n "$branch" ] && in_git=1
+in_git=0 branch=""
 ahead=0 behind=0 staged=0 unstaged=0 untracked=0 conflicted=0 op_state=""
-# Porcelain v2 supplies the branch and counters together. On a network share
-# omit untracked files rather than walking the whole tree on every prompt.
-set -- status --porcelain=2 --branch
-[ "$mode" = --network ] && set -- "$@" --untracked-files=no
-if [ "$mode" != --basic ] && status_lines="$(GIT_OPTIONAL_LOCKS=0 git "$@" 2>/dev/null)"; then
+probe_git() {
+	local status_lines line git_dir
+	status_lines="$(GIT_OPTIONAL_LOCKS=0 git "$@" --porcelain=2 --branch 2>/dev/null)" || return
 	in_git=1
 	while IFS= read -r line; do
 		case "$line" in
@@ -190,30 +62,7 @@ EOF
 		[ -f "$git_dir/REVERT_HEAD" ] && op_state="revert"
 		[ -f "$git_dir/BISECT_LOG" ] && op_state="bisect"
 	fi
-fi
-
-branch_fg="$git_green"
-[ "$mode" = --basic ] && branch_fg="$cyan"
-if [ "$conflicted" -gt 0 ] || [ -n "$op_state" ]; then
-	branch_fg="$git_red"
-elif [ "$staged" -gt 0 ] || [ "$unstaged" -gt 0 ] || [ "$untracked" -gt 0 ] || [ "${ahead:-0}" -gt 0 ] || [ "${behind:-0}" -gt 0 ]; then
-	branch_fg="$orange"
-fi
-
-counters="" counters_w=0
-add_counter() {
-	local text="$2"
-	[ -n "$text" ] || return
-	counters+="${esc}[38;2;${1}m$text "
-	counters_w=$((counters_w + ${#text} + 1))
 }
-[ "$ahead" -gt 0 ] && add_counter "$git_green" "⇡$ahead"
-[ "$staged" -gt 0 ] && add_counter "$git_green" "+$staged"
-[ "$untracked" -gt 0 ] && add_counter "$git_green" "?$untracked"
-[ "$unstaged" -gt 0 ] && add_counter "$git_yellow" "!$unstaged"
-[ "$behind" -gt 0 ] && add_counter "$git_red" "⇣$behind"
-[ "$conflicted" -gt 0 ] && add_counter "$git_red" "~$conflicted"
-add_counter "$git_red" "$op_state"
 
 # Right side: segments as "bg|text" lines, most important first. Display order is
 # status, duration, languages and tools, then the clock last.
@@ -282,7 +131,192 @@ project_tools() {
 	fi
 }
 
-[ "$mode" = --basic ] || project_tools
+# Match the physical directory, but display the logical path the user entered.
+on_network() {
+	local physical line mountpoint
+	physical="$(pwd -P)" || return 0
+	if [ -r /proc/self/mounts ]; then
+		physical="$physical" awk '$3 ~ /^(cifs|smb3|smbfs|nfs|nfs4|fuse[.]sshfs)$/ {
+			gsub(/\\040/, " ", $2)
+			if (index(ENVIRON["physical"] "/", $2 "/") == 1) found = 1
+		} END { exit !found }' /proc/self/mounts
+	else
+		while IFS= read -r line; do
+			[ -n "$line" ] || continue
+			mountpoint=${line#* on }
+			case "$physical/" in "${mountpoint% (*}/"*) return 0 ;; esac
+		done <<EOF
+$(mount -t smbfs,nfs,afpfs 2>/dev/null)
+EOF
+		return 1
+	fi
+}
+
+# Keep network workers off Starship's output pipe. If a worker hangs in the
+# kernel, kill only its process group and return without waiting for it.
+network_probes() {
+	if ! command -v perl >/dev/null; then
+		timeout -s KILL 0.48 /bin/bash "$0" --probe 2>/dev/null
+		return
+	fi
+	perl -MTime::HiRes=alarm -e '
+		sub bounded {
+			my ($budget, @cmd) = @_;
+			pipe(my $reader, my $writer) or die;
+			my $pid = fork() // die;
+			if (!$pid) {
+				setpgrp(0, 0) or die;
+				open STDOUT, ">&", $writer or die;
+				exec @cmd or die;
+			}
+			close $writer;
+			my $result = "";
+			local $SIG{ALRM} = sub { kill 9, -$pid; die "timeout" };
+			eval {
+				alarm $budget;
+				$result .= $_ while <$reader>;
+				waitpid $pid, 0;
+			};
+			alarm 0;
+			return $result;
+		}
+		print bounded(0.48, "/bin/bash", $ARGV[0], "--probe")
+		   || "head:" . bounded(0.10, "/bin/sh", "-c",
+		       "git symbolic-ref --quiet --short HEAD || git rev-parse --short HEAD");
+	' "$0" 2>/dev/null
+}
+
+# Git and tool detection share one deadline. Write the Git row as soon as
+# it is ready so a slow tool cannot discard completed status information.
+if [ "$1" = --probe ]; then
+	{
+		# Different clients report different owners and inode metadata for the
+		# same SMB files. Keep size and time checks without rereading every file.
+		probe_git -c core.checkStat=minimal status --untracked-files=no
+		printf 'git:%s:%s:%s:%s:%s:%s:%s:%s\n' "$in_git" "$ahead" "$behind" \
+			"$staged" "$unstaged" "$conflicted" "$op_state" "$branch"
+	} &
+	project_tools
+	wait
+	printf '%s' "$extras"
+	exit 0
+fi
+
+branch_fg="$git_green"
+if on_network; then
+	# Git ref names cannot contain colons. The remaining lines are tool segments.
+	{
+		IFS= read -r row
+		case "$row" in
+			git:*) IFS=':' read -r _ in_git ahead behind staged unstaged conflicted op_state branch <<< "$row" ;;
+			head:?*) in_git=1 branch=${row#head:} branch_fg="$cyan" ;;
+		esac
+		IFS= read -r -d '' extras
+	} <<< "$(network_probes)"
+else
+	probe_git status
+	project_tools
+fi
+
+# Measure characters, not bytes, whatever locale the shell was started with.
+case "${LC_ALL:-${LC_CTYPE:-$LANG}}" in
+	*[Uu][Tt][Ff]8|*[Uu][Tt][Ff]-8) ;;
+	*)
+		LC_ALL="$(locale -a 2>/dev/null | awk 'tolower($0) ~ /^c\.utf-?8$/ { c = $0 } tolower($0) ~ /\.utf-?8$/ && !utf8 { utf8 = $0 } END { print c ? c : utf8 }')"
+		export LC_ALL
+		;;
+esac
+
+# Starship gives custom commands neither the width, the last exit status nor its
+# duration; they exist only on the command line of the starship process that runs us.
+args=""
+pid=$PPID
+while [ "${pid:-1}" -gt 1 ]; do
+	if [ -r "/proc/$pid/comm" ]; then
+		read -r comm <"/proc/$pid/comm" && [ "$comm" = starship ] && break
+		read -r _ _ _ pid _ <"/proc/$pid/stat" 2>/dev/null || pid=1
+	else
+		info="$(ps -ww -o ppid=,comm=,args= -p "$pid" 2>/dev/null)" || break
+		read -r parent comm command_line <<EOF
+$info
+EOF
+		if [ "${comm##*/}" = starship ]; then
+			args="$command_line"
+			break
+		fi
+		pid="$parent"
+	fi
+done
+status=0 duration=0 cols=""
+read_arg() {
+	case "$1" in
+		--status=*) status=${1#*=} ;;
+		--cmd-duration=*) duration=${1#*=} ;;
+		--terminal-width=*) cols=${1#*=} ;;
+	esac
+}
+if [ -r "/proc/$pid/cmdline" ]; then
+	while IFS= read -r -d '' arg; do read_arg "$arg"; done <"/proc/$pid/cmdline"
+else
+	set -f
+	for arg in $args; do read_arg "$arg"; done
+	set +f
+fi
+cols="${MIAMI_WIND_COLS:-$cols}"
+if [ -z "$cols" ]; then
+	size="$(stty size 2>/dev/null </dev/tty)"
+	cols="${size##* }"
+fi
+cols="${cols:-80}"
+
+# Glyphs
+esc=$'\033'
+lead_icon=$'\363\261\232\235'
+sep_r=$'\356\202\260'
+sep_l=$'\356\202\262'
+cap_r=$'\356\202\264'
+branch_icon=$'\357\220\230'
+
+# Left side: host and path
+
+host="${HOSTNAME:-$(uname -n)}"
+host="${host%%.*}"
+
+path="$PWD"
+case "$path" in
+	"$HOME") path="~" ;;
+	"$HOME"/*) path="~${path#"$HOME"}" ;;
+esac
+path=${path//Documents/$'\363\260\210\231 '}
+path=${path//Downloads/$'\357\200\231 '}
+path=${path//Music/$'\357\200\201 '}
+path=${path//Pictures/$'\357\200\276 '}
+path=${path//Developer/$'\363\260\262\213 '}
+# Keep the last three directories, like Starship's truncation_length = 3.
+prefix=${path%/*/*/*}
+[ -n "$prefix" ] && [ "$prefix" != "$path" ] && path="…${path#"$prefix"}"
+
+if [ "$conflicted" -gt 0 ] || [ -n "$op_state" ]; then
+	branch_fg="$git_red"
+elif [ "$staged" -gt 0 ] || [ "$unstaged" -gt 0 ] || [ "$untracked" -gt 0 ] || [ "${ahead:-0}" -gt 0 ] || [ "${behind:-0}" -gt 0 ]; then
+	branch_fg="$orange"
+fi
+
+counters="" counters_w=0
+add_counter() {
+	local text="$2"
+	[ -n "$text" ] || return
+	counters+="${esc}[38;2;${1}m$text "
+	counters_w=$((counters_w + ${#text} + 1))
+}
+[ "$ahead" -gt 0 ] && add_counter "$git_green" "⇡$ahead"
+[ "$staged" -gt 0 ] && add_counter "$git_green" "+$staged"
+[ "$untracked" -gt 0 ] && add_counter "$git_green" "?$untracked"
+[ "$unstaged" -gt 0 ] && add_counter "$git_yellow" "!$unstaged"
+[ "$behind" -gt 0 ] && add_counter "$git_red" "⇣$behind"
+[ "$conflicted" -gt 0 ] && add_counter "$git_red" "~$conflicted"
+add_counter "$git_red" "$op_state"
+
 add_tool $'\363\260\270\217' "$AWS_PROFILE" "$yellow"
 if [ -n "$DIRENV_FILE" ] || [ -n "$DIRENV_DIR" ]; then
 	add_tool $'\363\261\201\277' direnv "$cyan"
